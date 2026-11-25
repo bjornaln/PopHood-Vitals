@@ -1,0 +1,1154 @@
+#!/usr/bin/env python3
+import sys
+import glob
+import os
+import re
+import shlex
+import shutil
+import socket
+import subprocess
+import psutil
+import time
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Qt imports
+# ─────────────────────────────────────────────────────────────────────────────
+from PySide6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+    QTabWidget, QTextEdit, QLabel, QProgressBar, QTableWidget,
+    QTableWidgetItem, QHeaderView, QPushButton, QMessageBox, QCheckBox,
+    QAbstractItemView
+)
+from PySide6.QtCore import QTimer, Qt
+from PySide6.QtGui import QPainter, QColor, QPen
+from PySide6.QtCharts import QChart, QChartView, QLineSeries, QValueAxis
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Main window
+# ─────────────────────────────────────────────────────────────────────────────
+class SystemSleuthApp(QMainWindow):
+    # keep the last 60 seconds of temperature data per sensor
+    MAX_TEMP_POINTS = 60
+    # dark background colour that matches the rest of the UI
+    CHART_BG_COLOR = "#1e1e1e"
+
+    # ------------------------------------------------------------------ #
+    #  Sensor curation
+    # ------------------------------------------------------------------ #
+    # hwmon chip names that represent the CPU, in order of preference.
+    CPU_CHIPS = ("k10temp", "coretemp", "zenpower", "cpu_thermal", "soc_thermal")
+    # Preferred label inside the CPU chip (first match wins).
+    CPU_LABELS = ("Tctl", "Package id 0", "Tdie", "CPU")
+
+    # GPU hwmon chips → preferred labels (first match wins).
+    GPU_CHIPS = {
+        "amdgpu": ("edge", "junction"),
+        "radeon": ("edge", "temp1"),
+        "nouveau": ("GPU core", "temp1"),
+    }
+
+    # hwmon chips that belong to physical disks.  These are read straight
+    # from sysfs because psutil merges same-named chips (every NVMe drive is
+    # just "nvme"), which makes labels such as "Composite" collide.
+    DISK_CHIPS = {"nvme", "drivetemp"}
+
+    # one colour per series
+    SERIES_COLOURS = (
+        "#ff6f61", "#61a0ff", "#ffb74d", "#81c784",
+        "#ba68c8", "#4dd0e1", "#f06292", "#aed581",
+    )
+
+    # ARPHRD_* interface types → human readable names
+    NET_TYPES = {
+        1: "Ethernet",
+        24: "IEEE 802.11",
+        32: "InfiniBand",
+        512: "PPP",
+        768: "IPIP tunnel",
+        769: "GRE tunnel",
+        772: "Loopback",
+        776: "SIT tunnel",
+        778: "GRE tap",
+        65534: "Tunnel",
+    }
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("SystemSleuth – Hardware & System Dashboard")
+        self.resize(1000, 700)
+
+        # ---------- central widget ----------
+        central = QWidget()
+        self.setCentralWidget(central)
+        main_layout = QVBoxLayout(central)
+
+        # ---------- title ----------
+        title = QLabel("🔍 SystemSleuth Dashboard")
+        title.setStyleSheet("font-size: 20px; font-weight: bold; margin: 10px;")
+        main_layout.addWidget(title)
+
+        # ---------- tab widget ----------
+        self.tabs = QTabWidget()
+        main_layout.addWidget(self.tabs)
+
+        # ---------- data containers ----------
+        # sensor_name → [(timestamp, temperature), …]
+        self.temp_history: dict[str, list[tuple[float, float]]] = {}
+        # sensor_name → QLineSeries currently attached to the chart
+        self.temp_series: dict[str, QLineSeries] = {}
+
+        # ---------- build each tab ----------
+        self.init_overview_tab()
+        self.init_temps_tab()          # chart version
+        self.init_storage_tab()
+        self.init_smart_tab()
+        self.init_usb_tab()
+        self.init_pci_tab()
+        self.init_network_tab()
+
+        # Refresh network info whenever its tab becomes visible.
+        self.tabs.currentChanged.connect(self._on_tab_changed)
+
+        # ---------- timer for live updates ----------
+        # Prime psutil so the first cpu_percent() call returns a real value
+        # instead of the documented 0.0 of a "first call".
+        psutil.cpu_percent(interval=None)
+
+        self.timer = QTimer(self)
+        self.timer.setInterval(1000)               # 1 s
+        self.timer.timeout.connect(self.update_metrics)
+        self.timer.timeout.connect(self._update_temp_chart)   # chart updater
+        self.timer.start()
+
+        # ---------- initial data load ----------
+        self.update_metrics()          # fill CPU/RAM/disk right away
+        self.load_command_data()
+
+    # --------------------------------------------------------------------- #
+    #  Overview / Metrics tab
+    # --------------------------------------------------------------------- #
+    def init_overview_tab(self):
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+
+        self.cpu_label = QLabel("CPU Usage: 0%")
+        self.cpu_progress = QProgressBar()
+        self.cpu_progress.setRange(0, 100)
+
+        self.mem_label = QLabel("Memory Usage: 0 / 0 GB (0%)")
+        self.mem_progress = QProgressBar()
+        self.mem_progress.setRange(0, 100)
+
+        self.disk_label = QLabel("Disk Usage:")
+        self.disk_text = QTextEdit()
+        self.disk_text.setReadOnly(True)
+        self.disk_text.setFontFamily("Monospace")
+
+        for w in (self.cpu_label, self.cpu_progress,
+                  self.mem_label, self.mem_progress,
+                  self.disk_label, self.disk_text):
+            layout.addWidget(w)
+
+        self.tabs.addTab(tab, "Overview & Metrics")
+
+    # ─────────────────────────────────────────────────────────────────────────────
+    #  Temperatures tab – live chart (fixed)
+    # ─────────────────────────────────────────────────────────────────────────────
+    def init_temps_tab(self):
+        """Create the Temperatures tab with a live line‑chart."""
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+
+        # ---- Controls -----------------------------------------------------
+        controls = QHBoxLayout()
+        btn_reset = QPushButton("Reset History")
+        btn_reset.clicked.connect(self.reset_temp_history)
+        controls.addWidget(btn_reset)
+
+        self.show_all_sensors = QCheckBox("Show all sensors")
+        self.show_all_sensors.setToolTip(
+            "Plot every sensor the kernel exposes instead of the curated "
+            "CPU / GPU / disk view."
+        )
+        self.show_all_sensors.toggled.connect(self._on_temp_mode_changed)
+        controls.addWidget(self.show_all_sensors)
+        controls.addStretch(1)
+        layout.addLayout(controls)
+
+        # ---- Chart --------------------------------------------------------
+        self.chart = QChart()
+        self.chart.setTheme(QChart.ChartThemeDark)
+        self.chart.setTitle("CPU / GPU / Disk Temperatures (last 60 s)")
+        self.chart.setBackgroundBrush(QColor(self.CHART_BG_COLOR))
+        self.chart.legend().setVisible(True)
+
+        # Create the axes **once** and keep references
+        self.axis_x = QValueAxis()
+        self.axis_x.setLabelFormat("%d")
+        self.axis_x.setTitleText("seconds ago")
+        self.axis_x.setRange(0, self.MAX_TEMP_POINTS)   # 0 = now, 60 = 60 s ago
+        self.axis_x.setReverse(True)                    # newest reading on the right
+        self.axis_x.setTickCount(7)
+
+        self.axis_y = QValueAxis()
+        self.axis_y.setLabelFormat("%d")
+        self.axis_y.setTitleText("°C")
+        self.axis_y.setRange(0, 100)   # will be stretched later if needed
+
+        # Attach the axes to the (initially empty) chart
+        self.chart.addAxis(self.axis_x, Qt.AlignBottom)
+        self.chart.addAxis(self.axis_y, Qt.AlignLeft)
+
+        self.chart_view = QChartView(self.chart)
+        self.chart_view.setRenderHint(QPainter.Antialiasing)
+        self.chart_view.setRenderHint(QPainter.TextAntialiasing)
+        layout.addWidget(self.chart_view)
+
+        self.temp_status = QLabel("Waiting for temperature readings …")
+        layout.addWidget(self.temp_status)
+
+        self.tabs.addTab(tab, "Temperatures")
+
+    def reset_temp_history(self):
+        """Clear stored points and remove all series from the chart."""
+        self.temp_history.clear()
+        self.chart.removeAllSeries()
+        self.temp_series.clear()
+        self.axis_y.setRange(0, 100)
+        self.temp_status.setText("History cleared.")
+
+    def _on_temp_mode_changed(self, _checked):
+        """Switch between curated and full sensor list."""
+        # Labels differ between modes, so don't mix the two histories.
+        self.reset_temp_history()
+        self._update_temp_chart()
+
+    # ------------------------------------------------------------------ #
+    #  Sensor selection / reading
+    # ------------------------------------------------------------------ #
+    def _collect_temp_readings(self):
+        """Return ({display_name: °C}, error_message_or_None)."""
+        try:
+            temps = psutil.sensors_temperatures()
+        except Exception as exc:
+            return {}, str(exc)
+
+        if self.show_all_sensors.isChecked():
+            return self._all_sensor_readings(temps), None
+        return self._curated_sensor_readings(temps), None
+
+    def _curated_sensor_readings(self, temps):
+        """One line for the CPU, one for the GPU, one per physical disk."""
+        readings = {}
+
+        # --- CPU -----------------------------------------------------------
+        for chip in self.CPU_CHIPS:
+            entries = temps.get(chip)
+            if not entries:
+                continue
+            entry = self._pick_entry(entries, self.CPU_LABELS)
+            if entry is not None and entry.current is not None:
+                readings[f"CPU ({entry.label or chip})"] = entry.current
+            break
+
+        # --- GPU -----------------------------------------------------------
+        for chip, preferred in self.GPU_CHIPS.items():
+            entries = temps.get(chip)
+            if not entries:
+                continue
+            entry = self._pick_entry(entries, preferred)
+            if entry is not None and entry.current is not None:
+                readings[f"GPU ({entry.label or chip})"] = entry.current
+            break
+
+        # --- Disks ---------------------------------------------------------
+        readings.update(self._disk_sensor_readings(all_sensors=False))
+        return readings
+
+    def _all_sensor_readings(self, temps):
+        """Every sensor psutil exposes, with per-chip unique names."""
+        readings = {}
+        for chip, entries in temps.items():
+            if chip in self.DISK_CHIPS:
+                continue    # handled via sysfs below (keeps drives distinct)
+
+            seen = {}
+            for entry in entries:
+                if entry.current is None:
+                    continue
+                base = entry.label or chip
+                seen[base] = seen.get(base, 0) + 1
+                suffix = "" if seen[base] == 1 else f" #{seen[base]}"
+                readings[f"{chip}: {base}{suffix}"] = entry.current
+
+        readings.update(self._disk_sensor_readings(all_sensors=True))
+        return readings
+
+    def _disk_sensor_readings(self, all_sensors=False):
+        """Read disk temperatures from sysfs, keyed by real block device.
+
+        sysfs also tells us which hwmon device belongs to which drive, so
+        every disk gets its own series and a readable name.
+        """
+        readings = {}
+        for hwmon in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+            chip = self._read_sysfs(os.path.join(hwmon, "name"))
+            if chip not in self.DISK_CHIPS:
+                continue
+
+            device = self._hwmon_block_device(hwmon, chip)
+            if device is None:
+                continue
+
+            model = self._read_sysfs(f"/sys/block/{device}/device/model")
+            short_model = model.split()[0] if model else ""
+            display = f"{device} {short_model}".strip()
+
+            if not all_sensors:
+                value = self._read_temp_value(os.path.join(hwmon, "temp1_input"))
+                if value is not None:
+                    readings[display] = value
+                continue
+
+            for path in sorted(glob.glob(os.path.join(hwmon, "temp*_input"))):
+                value = self._read_temp_value(path)
+                if value is None:
+                    continue
+                label = self._read_sysfs(
+                    path[: -len("_input")] + "_label"
+                ) or os.path.basename(path)[: -len("_input")]
+                readings[f"{display}: {label}"] = value
+
+        return readings
+
+    @staticmethod
+    def _hwmon_block_device(hwmon, chip):
+        """Map a hwmon directory to its block device name (e.g. nvme0n1)."""
+        # SATA drives (drivetemp): .../device/block/sda
+        blocks = sorted(glob.glob(os.path.join(hwmon, "device", "block", "*")))
+        if blocks:
+            return os.path.basename(blocks[0])
+
+        if chip == "nvme":
+            # NVMe: .../device -> .../nvme/nvme0
+            controller = os.path.basename(
+                os.path.realpath(os.path.join(hwmon, "device"))
+            )
+            namespaces = sorted(glob.glob(f"/sys/block/{controller}n[0-9]*"))
+            if namespaces:
+                return os.path.basename(namespaces[0])
+        return None
+
+    @staticmethod
+    def _pick_entry(entries, preferred_labels):
+        """Return the first entry whose label matches, else the first entry."""
+        for wanted in preferred_labels:
+            for entry in entries:
+                if (entry.label or "") == wanted:
+                    return entry
+        return entries[0] if entries else None
+
+    @staticmethod
+    def _read_sysfs(path):
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                return fh.read().strip()
+        except OSError:
+            return ""
+
+    @classmethod
+    def _read_temp_value(cls, path):
+        """Read a hwmon temp*_input file (millidegrees) as °C."""
+        try:
+            return int(cls._read_sysfs(path)) / 1000.0
+        except ValueError:
+            return None
+
+    def _update_temp_chart(self):
+        """Collect temperature data and redraw the chart."""
+        readings, error = self._collect_temp_readings()
+
+        if error is not None:
+            self.temp_status.setText(f"Could not read temperature sensors: {error}")
+            return
+
+        if not readings:
+            if self.show_all_sensors.isChecked():
+                self.temp_status.setText(
+                    "No temperature sensors detected "
+                    "(psutil.sensors_temperatures() returned nothing)."
+                )
+            else:
+                self.temp_status.setText(
+                    "No CPU / GPU / disk temperature sensors found. "
+                    "Tick 'Show all sensors' to plot every available sensor."
+                )
+            return
+
+        now = time.time()
+
+        # ---- update per‑sensor history -----------------------------------
+        for label, value in readings.items():
+            hist = self.temp_history.setdefault(label, [])
+            hist.append((now, value))
+            # keep only the last MAX_TEMP_POINTS seconds
+            while hist and (now - hist[0][0]) > self.MAX_TEMP_POINTS:
+                hist.pop(0)
+
+        # ---- rebuild series (one series per sensor) ----------------------
+        # Reuse the existing QLineSeries objects: the legend stops flickering
+        # and the series stay attached to their axes.
+        max_temp = 0
+
+        # Drop series whose sensor disappeared.
+        for label in list(self.temp_series):
+            if label not in self.temp_history:
+                self.chart.removeSeries(self.temp_series.pop(label))
+
+        for idx, (label, points) in enumerate(self.temp_history.items()):
+            series = self.temp_series.get(label)
+            if series is None:
+                series = QLineSeries()
+                series.setName(label)
+                pen = QPen(QColor(self.SERIES_COLOURS[idx % len(self.SERIES_COLOURS)]))
+                pen.setWidth(2)
+                series.setPen(pen)
+                # A series must be added to the chart *before* attaching axes.
+                self.chart.addSeries(series)
+                series.attachAxis(self.axis_x)
+                series.attachAxis(self.axis_y)
+                self.temp_series[label] = series
+
+            series.clear()
+            for ts, val in points:
+                series.append(now - ts, val)   # seconds ago
+                max_temp = max(max_temp, val)
+
+        # ---- adjust Y‑axis range if needed --------------------------------
+        self.axis_y.setRange(0, max(100, int(max_temp) + 10))
+        # X‑axis stays static (0‑MAX_TEMP_POINTS)
+        self.temp_status.setText(
+            f"Live • {len(self.temp_series)} sensor(s) • "
+            f"updated {time.strftime('%H:%M:%S')}"
+        )
+
+    # --------------------------------------------------------------------- #
+    #  Storage (lsblk) tab
+    # --------------------------------------------------------------------- #
+    def init_storage_tab(self):
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+
+        btn_refresh = QPushButton("Refresh Storage (lsblk)")
+        btn_refresh.clicked.connect(self.load_storage)
+        layout.addWidget(btn_refresh)
+
+        self.storage_text = QTextEdit()
+        self.storage_text.setReadOnly(True)
+        self.storage_text.setFontFamily("Monospace")
+        layout.addWidget(self.storage_text)
+
+        self.tabs.addTab(tab, "Storage (lsblk)")
+
+    # --------------------------------------------------------------------- #
+    #  S.M.A.R.T. tab
+    # --------------------------------------------------------------------- #
+    def init_smart_tab(self):
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+
+        btn_refresh = QPushButton("Refresh S.M.A.R.T. Data (Requires Auth)")
+        btn_refresh.clicked.connect(self.load_smart)
+        layout.addWidget(btn_refresh)
+
+        self.smart_text = QTextEdit()
+        self.smart_text.setReadOnly(True)
+        self.smart_text.setFontFamily("Monospace")
+        layout.addWidget(self.smart_text)
+
+        self.tabs.addTab(tab, "S.M.A.R.T.")
+
+    # --------------------------------------------------------------------- #
+    #  USB (lsusb) tab
+    # --------------------------------------------------------------------- #
+    def init_usb_tab(self):
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+
+        btn_refresh = QPushButton("Refresh USB Devices (lsusb)")
+        btn_refresh.clicked.connect(self.load_usb)
+        layout.addWidget(btn_refresh)
+
+        self.usb_text = QTextEdit()
+        self.usb_text.setReadOnly(True)
+        self.usb_text.setFontFamily("Monospace")
+        layout.addWidget(self.usb_text)
+
+        self.tabs.addTab(tab, "USB (lsusb)")
+
+    # --------------------------------------------------------------------- #
+    #  PCI (lspci) tab
+    # --------------------------------------------------------------------- #
+    def init_pci_tab(self):
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+
+        btn_refresh = QPushButton("Refresh PCI Devices (lspci)")
+        btn_refresh.clicked.connect(self.load_pci)
+        layout.addWidget(btn_refresh)
+
+        self.pci_text = QTextEdit()
+        self.pci_text.setReadOnly(True)
+        self.pci_text.setFontFamily("Monospace")
+        layout.addWidget(self.pci_text)
+
+        self.tabs.addTab(tab, "PCI (lspci)")
+
+    # --------------------------------------------------------------------- #
+    #  Network tab
+    # --------------------------------------------------------------------- #
+    def init_network_tab(self):
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+
+        controls = QHBoxLayout()
+        btn_refresh = QPushButton("Refresh Network Info")
+        btn_refresh.clicked.connect(self.load_network)
+        controls.addWidget(btn_refresh)
+        controls.addStretch(1)
+        layout.addLayout(controls)
+
+        self.net_summary = QLabel("Collecting network information …")
+        self.net_summary.setWordWrap(True)
+        layout.addWidget(self.net_summary)
+
+        self.wifi_label = QLabel()
+        self.wifi_label.setStyleSheet("font-family: monospace;")
+        self.wifi_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        self.wifi_label.setWordWrap(True)
+        self.wifi_label.setVisible(False)
+        layout.addWidget(self.wifi_label)
+
+        self.net_table = QTableWidget(0, 7)
+        self.net_table.setHorizontalHeaderLabels(
+            ["Interface", "Type", "State", "Speed", "Duplex",
+             "IPv4 address", "MAC address"]
+        )
+        self.net_table.setEditTriggers(
+            QAbstractItemView.EditTrigger.NoEditTriggers
+        )
+        self.net_table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows
+        )
+        self.net_table.verticalHeader().setVisible(False)
+        header = self.net_table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        header.setStretchLastSection(True)
+        layout.addWidget(self.net_table, 1)
+
+        self.network_tab = tab
+        self.tabs.addTab(tab, "Network")
+
+    def load_network(self):
+        """Populate the Network tab with interfaces and Wi-Fi details."""
+        stats = psutil.net_if_stats()
+        addrs = psutil.net_if_addrs()
+        wireless = self._wireless_interfaces()
+        primary = self._primary_interface()
+
+        # ---- Wi-Fi details first, the table reuses the link rate ----------
+        wifi_infos = {}
+        for name in sorted(wireless):
+            wifi_infos[name] = self._wifi_info(name)
+
+        rows = []
+        for name in sorted(stats):
+            if name == "lo":
+                continue
+            st = stats[name]
+            iface_addrs = addrs.get(name, [])
+            ipv4 = self._first_address(iface_addrs, socket.AF_INET)
+            mac = self._first_address(iface_addrs, psutil.AF_LINK)
+            ipv6 = [
+                a.address for a in iface_addrs
+                if a.family == socket.AF_INET6
+                and not a.address.lower().startswith("fe80")
+            ]
+
+            wifi = wifi_infos.get(name)
+            kind = "Wi-Fi" if name in wireless else self._net_type(name)
+
+            speed = self._format_speed(st.speed)
+            if kind == "Wi-Fi" and wifi and wifi.get("rate"):
+                speed = wifi["rate"]
+
+            rows.append({
+                "name": name,
+                "type": kind,
+                "state": "Up" if st.isup else "Down",
+                "speed": speed,
+                "duplex": self._format_duplex(st.duplex),
+                "ipv4": ipv4,
+                "mac": mac,
+                "ipv6": ipv6,
+            })
+
+        # ---- summary ------------------------------------------------------
+        if primary is None:
+            # No /proc/net/route (or no default route): use the first up
+            # interface that actually has an IPv4 address.
+            for info in rows:
+                if info["state"] == "Up" and info["ipv4"] != "—":
+                    primary = info["name"]
+                    break
+
+        if primary and primary in stats:
+            st = stats[primary]
+            kind = "Wi-Fi" if primary in wireless else self._net_type(primary)
+            parts = [f"{primary} ({kind})"]
+            speed = self._format_speed(st.speed)
+            if kind == "Wi-Fi" and wifi_infos.get(primary, {}).get("rate"):
+                speed = wifi_infos[primary]["rate"]
+            if speed != "—":
+                parts.append(speed)
+            duplex = self._format_duplex(st.duplex)
+            if duplex != "—":
+                parts.append(f"{duplex} duplex")
+            ipv4 = self._first_address(addrs.get(primary, []), socket.AF_INET)
+            if ipv4:
+                parts.append(ipv4)
+            wifi = wifi_infos.get(primary)
+            if wifi and wifi.get("ssid"):
+                parts.append(f'SSID "{wifi["ssid"]}"')
+            self.net_summary.setText("Primary connection: " + " • ".join(parts))
+        else:
+            self.net_summary.setText("No active network connection detected.")
+
+        # ---- interface table ---------------------------------------------
+        self.net_table.setRowCount(len(rows))
+        for row, info in enumerate(rows):
+            values = [
+                info["name"], info["type"], info["state"], info["speed"],
+                info["duplex"], info["ipv4"], info["mac"],
+            ]
+            for col, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                if col == 2:
+                    item.setForeground(
+                        QColor("#81c784" if info["state"] == "Up" else "#ff6f61")
+                    )
+                if col == 5 and info["ipv6"]:
+                    item.setToolTip("IPv6:\n" + "\n".join(info["ipv6"]))
+                self.net_table.setItem(row, col, item)
+
+        # ---- Wi-Fi details -------------------------------------------------
+        blocks = []
+        for name in sorted(wireless):
+            blocks.append(self._format_wifi_block(name, wifi_infos[name]))
+        if blocks:
+            self.wifi_label.setText("\n".join(blocks))
+            self.wifi_label.setVisible(True)
+        else:
+            self.wifi_label.setVisible(False)
+
+    # ------------------------------------------------------------------ #
+    #  Network helpers
+    # ------------------------------------------------------------------ #
+    def _wireless_interfaces(self):
+        """Names of interfaces that have a /sys/class/net/*/wireless dir."""
+        result = set()
+        for path in glob.glob("/sys/class/net/*/wireless"):
+            result.add(os.path.basename(os.path.dirname(path)))
+        return result
+
+    @staticmethod
+    def _first_address(entries, family):
+        for entry in entries:
+            if entry.family == family and entry.address:
+                return entry.address
+        return "—"
+
+    @staticmethod
+    def _net_type(name):
+        raw = SystemSleuthApp._read_sysfs(f"/sys/class/net/{name}/type")
+        try:
+            type_id = int(raw)
+        except ValueError:
+            return "Unknown"
+        label = SystemSleuthApp.NET_TYPES.get(type_id, f"Type {type_id}")
+        # Ethernet-like interfaces without a backing device are virtual
+        # (bridges, veth pairs, VPN leak-protection devices, …).
+        if type_id == 1 and not os.path.exists(f"/sys/class/net/{name}/device"):
+            return "Virtual Ethernet"
+        return label
+
+    @staticmethod
+    def _format_speed(speed):
+        if not speed:
+            return "—"
+        if speed >= 1000:
+            return f"{speed / 1000:g} Gb/s"
+        return f"{speed} Mb/s"
+
+    @staticmethod
+    def _format_duplex(duplex):
+        if duplex == psutil.NIC_DUPLEX_FULL:
+            return "Full"
+        if duplex == psutil.NIC_DUPLEX_HALF:
+            return "Half"
+        return "—"
+
+    @staticmethod
+    def _primary_interface():
+        """Interface of the IPv4 default route with the lowest metric."""
+        routes = []
+        try:
+            with open("/proc/net/route", "r", encoding="utf-8") as fh:
+                next(fh, None)
+                for line in fh:
+                    fields = line.split()
+                    if len(fields) >= 8 and fields[1] == "00000000":
+                        try:
+                            routes.append((int(fields[6]), fields[0]))
+                        except ValueError:
+                            continue
+        except OSError:
+            return None
+        return min(routes)[1] if routes else None
+
+    @staticmethod
+    def _run_net_cmd(cmd):
+        """Run a small network utility, returning stdout or ''."""
+        try:
+            result = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=2, check=False
+            )
+            return result.stdout.strip() if result.returncode == 0 else ""
+        except (OSError, subprocess.SubprocessError):
+            return ""
+
+    def _wifi_info(self, iface):
+        """Best-effort Wi-Fi details, using iw → nmcli → iwgetid → sysfs."""
+        info = {
+            "ssid": None, "signal_dbm": None, "signal_pct": None,
+            "rate": None, "freq": None, "security": None,
+        }
+
+        # 1) iw dev <iface> link
+        out = self._run_net_cmd(["iw", "dev", iface, "link"])
+        if out and "Not connected" not in out:
+            match = re.search(r"^\s*SSID:\s*(.+)$", out, re.MULTILINE)
+            if match:
+                info["ssid"] = match.group(1).strip()
+            match = re.search(r"^\s*signal:\s*(-?\d+)\s*dBm", out, re.MULTILINE)
+            if match:
+                info["signal_dbm"] = int(match.group(1))
+            match = re.search(
+                r"^\s*tx bitrate:\s*([\d.]+)\s*MBit/s", out, re.MULTILINE
+            )
+            if match:
+                info["rate"] = f"{float(match.group(1)):g} Mb/s"
+            match = re.search(r"^\s*freq:\s*([\d.]+)", out, re.MULTILINE)
+            if match:
+                info["freq"] = float(match.group(1))
+
+        # 2) nmcli (also gives security, which iw does not report)
+        if info["ssid"] is None or info["security"] is None:
+            out = self._run_net_cmd([
+                "nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,RATE,SECURITY",
+                "dev", "wifi",
+            ])
+            for line in out.splitlines():
+                if not line.startswith("*"):
+                    continue
+                fields = [f.replace("\\:", ":") for f in re.split(r"(?<!\\):", line)]
+                if len(fields) < 5:
+                    continue
+                if info["ssid"] is None and fields[1]:
+                    info["ssid"] = fields[1]
+                if info["signal_pct"] is None and fields[2]:
+                    try:
+                        info["signal_pct"] = int(fields[2])
+                    except ValueError:
+                        pass
+                if info["rate"] is None and fields[3]:
+                    info["rate"] = fields[3].replace("MB/s", "Mb/s")
+                if fields[4]:
+                    info["security"] = fields[4]
+                break
+
+        # 3) iwgetid -r <iface>
+        if info["ssid"] is None:
+            out = self._run_net_cmd(["iwgetid", "-r", iface])
+            if out:
+                info["ssid"] = out
+
+        # 4) /proc/net/wireless gives signal even without iw/nmcli
+        try:
+            with open("/proc/net/wireless", "r", encoding="utf-8") as fh:
+                for line in fh:
+                    name, sep, rest = line.partition(":")
+                    if not sep or name.strip() != iface:
+                        continue
+                    fields = rest.split()
+                    # status quality level noise ...
+                    quality = float(fields[1].rstrip("."))
+                    level = float(fields[2].rstrip("."))
+                    if info["signal_pct"] is None:
+                        info["signal_pct"] = round(quality / 70 * 100)
+                    if info["signal_dbm"] is None:
+                        info["signal_dbm"] = int(level)
+                    break
+        except (OSError, IndexError, ValueError):
+            pass
+
+        return info
+
+    @staticmethod
+    def _format_wifi_block(iface, info):
+        lines = [f"Wi-Fi:     {iface}"]
+        lines.append(f"SSID:      {info['ssid'] or 'unknown'}")
+
+        if info["signal_dbm"] is not None:
+            signal = f"{info['signal_dbm']} dBm"
+            if info["signal_pct"] is not None:
+                signal += f" ({info['signal_pct']}%)"
+            lines.append(f"Signal:    {signal}")
+        elif info["signal_pct"] is not None:
+            lines.append(f"Signal:    {info['signal_pct']}%")
+
+        if info["freq"]:
+            freq = info["freq"]
+            if freq < 3000:
+                band = "2.4 GHz"
+            elif freq < 5925:
+                band = "5 GHz"
+            else:
+                band = "6 GHz"
+            lines.append(f"Band:      {band} ({freq:g} MHz)")
+        if info["rate"]:
+            lines.append(f"TX rate:   {info['rate']}")
+        if info["security"]:
+            lines.append(f"Security:  {info['security']}")
+        return "\n".join(lines)
+
+    # --------------------------------------------------------------------- #
+    #  Live‑metrics updater (CPU, RAM, disks, also triggers temperature refresh)
+    # --------------------------------------------------------------------- #
+    def update_metrics(self):
+        # CPU
+        cpu_percent = psutil.cpu_percent(interval=None)
+        self.cpu_progress.setValue(int(cpu_percent))
+        self.cpu_label.setText(f"CPU Usage: {cpu_percent}%")
+
+        # Memory
+        mem = psutil.virtual_memory()
+        used_gb = mem.used / (1024**3)
+        total_gb = mem.total / (1024**3)
+        self.mem_progress.setValue(int(mem.percent))
+        self.mem_label.setText(
+            f"Memory Usage: {used_gb:.2f} GB / {total_gb:.2f} GB ({mem.percent}%)"
+        )
+
+        # Disk usage summary – one row per device.  btrfs subvolumes and bind
+        # mounts all share the same device, so collapse them into one entry.
+        by_device = {}
+        for part in psutil.disk_partitions(all=False):
+            device = part.device or part.mountpoint
+            # de-duplicate repeated mountpoint entries (e.g. /proc/mounts)
+            by_device.setdefault(device, {})[part.mountpoint] = part
+
+        disk_info = []
+        for device, mounts in by_device.items():
+            part = self._representative_mount(mounts.values())
+            try:
+                usage = psutil.disk_usage(part.mountpoint)
+            except (PermissionError, OSError):
+                continue
+            used = usage.used / (1024**3)
+            total = usage.total / (1024**3)
+            extra = f" (+{len(mounts) - 1} submounts)" if len(mounts) > 1 else ""
+            disk_info.append((
+                part.mountpoint,
+                f"Device: {device} | Mount: {part.mountpoint}{extra} | "
+                f"FS: {part.fstype} | "
+                f"Used: {used:.2f}/{total:.2f} GB ({usage.percent}%)",
+            ))
+
+        disk_info.sort(key=lambda item: item[0])
+        self.disk_text.setText(
+            "\n".join(line for _, line in disk_info)
+            or "No disk information available."
+        )
+
+    @staticmethod
+    def _representative_mount(parts):
+        """Pick the mount to report for a device: '/' first, else shallowest."""
+        for part in parts:
+            if part.mountpoint == "/":
+                return part
+        return min(
+            parts,
+            key=lambda p: (p.mountpoint.count("/"), len(p.mountpoint), p.mountpoint),
+        )
+
+    # --------------------------------------------------------------------- #
+    #  Helper to run external commands (lsblk, lsusb, lspci, etc.)
+    # --------------------------------------------------------------------- #
+    def run_cmd(self, cmd):
+        try:
+            result = subprocess.run(
+                cmd, capture_output=True, text=True, check=True
+            )
+            return result.stdout.strip()
+        except Exception as e:
+            return f"Error executing {' '.join(cmd)}: {e}"
+
+    # --------------------------------------------------------------------- #
+    #  Loaders for each tab (text‑based)
+    # --------------------------------------------------------------------- #
+    def load_command_data(self):
+        #self.load_temperatures()
+        self.load_storage()
+        self.load_usb()
+        self.load_pci()
+        self.load_network()
+
+    def _on_tab_changed(self, index):
+        """Refresh data that can change while the app is running."""
+        if self.tabs.widget(index) is self.network_tab:
+            self.load_network()
+
+    def load_temperatures(self):
+        lines = []
+        try:
+            temps = psutil.sensors_temperatures()
+            if not temps:
+                lines.append("No temperature sensors detected or supported.")
+            else:
+                for name, entries in temps.items():
+                    lines.append(f"[{name}]")
+                    for e in entries:
+                        label = f" ({e.label})" if e.label else ""
+                        high = f" | High: {e.high}°C" if e.high else ""
+                        crit = f" | Critical: {e.critical}°C" if e.critical else ""
+                        lines.append(
+                            f"  •{label} Current: {e.current}°C{high}{crit}"
+                        )
+                    lines.append("")
+        except Exception as e:
+            lines.append(f"Error fetching temperatures: {e}")
+
+        # Ensure the text widget exists before setting text
+        if hasattr(self, "temps_text"):
+            self.temps_text.setText("\n".join(lines))
+        else:
+            # Create a hidden placeholder if the UI never shows the text view
+            self.temps_text = QTextEdit()
+            self.temps_text.setReadOnly(True)
+            self.temps_text.setText("\n".join(lines))
+
+    def load_storage(self):
+        self.storage_text.setText(self.run_cmd(["lsblk"]))
+
+    def load_smart(self):
+        smart_output = []
+
+        drives = self._smart_drives()
+        if not drives:
+            smart_output.append(
+                "No physical drives found under /sys/block."
+            )
+            self.smart_text.setText("\n".join(smart_output))
+            return
+
+        smartctl = self._find_tool(
+            "smartctl", ("/usr/sbin", "/usr/local/sbin", "/sbin", "/usr/bin", "/bin")
+        )
+        if smartctl is None:
+            smart_output.append(
+                "smartctl was not found.\n\n"
+                "Install the 'smartmontools' package (same name on Fedora, "
+                "Ubuntu, Arch and openSUSE) and try again."
+            )
+            self.smart_text.setText("\n".join(smart_output))
+            return
+
+        shell = self._find_tool("sh", ("/bin", "/usr/bin"))
+        if shell is None:
+            smart_output.append("No POSIX shell (/bin/sh) found.")
+            self.smart_text.setText("\n".join(smart_output))
+            return
+
+        backend, prefix = self._privilege_backend()
+        if backend is None:
+            smart_output.append(
+                "No privilege-escalation tool found.\n\n"
+                "SystemSleuth needs root to read S.M.A.R.T. data. Install "
+                "polkit (which provides 'pkexec'; included by default on "
+                "Fedora, Ubuntu, KDE and GNOME desktops) or configure "
+                "passwordless sudo for smartctl."
+            )
+            self.smart_text.setText("\n".join(smart_output))
+            return
+
+        if backend == "pkexec":
+            smart_output.append(
+                "A system authentication dialog (polkit) will pop up to grant "
+                "root access for smartctl.\n"
+            )
+
+        # One authentication prompt for all drives. The marker lets us split
+        # the combined output back into per-drive blocks.
+        marker = "@@@DRIVE:"
+        cmd_str = "; ".join(
+            f'echo "{marker}{d}@@@"; '
+            f"{shlex.quote(smartctl)} -a {shlex.quote(d)}"
+            for d in drives
+        )
+
+        try:
+            # Do not use check=True: smartctl reports warnings through
+            # non-zero exit codes.
+            result = self._run_with_auth_dialog(
+                [*prefix, shell, "-c", cmd_str]
+            )
+
+            if result.returncode in (126, 127):
+                err = result.stderr.strip()
+                if "No authentication agent" in err:
+                    smart_output.append(
+                        "No polkit authentication agent is running.\n"
+                        "This is common over SSH or in minimal window "
+                        "managers. Start a desktop session (GNOME/KDE/XFCE "
+                        "provide an agent), or configure passwordless sudo."
+                    )
+                else:
+                    smart_output.append(
+                        "Authentication was cancelled or not granted — "
+                        "no S.M.A.R.T. data was collected."
+                    )
+                if err:
+                    smart_output.append(f"({err})")
+            elif not result.stdout.strip():
+                err = result.stderr.strip() or (
+                    f"{backend} exited with code {result.returncode}"
+                )
+                if "password is required" in err:
+                    smart_output.append(
+                        "sudo needs a password and this app cannot prompt for "
+                        "one. Configure passwordless sudo for smartctl, or "
+                        "install polkit (pkexec)."
+                    )
+                else:
+                    smart_output.append(
+                        f"Could not retrieve S.M.A.R.T. data:\n{err}"
+                    )
+            else:
+                for chunk in result.stdout.split(marker)[1:]:
+                    drive, _, body = chunk.partition("@@@")
+                    smart_output.append(f"=== S.M.A.R.T. Report for {drive} ===")
+                    smart_output.append(body.strip() or "(no output)")
+                    smart_output.append("\n" + "=" * 50 + "\n")
+                if result.stderr.strip():
+                    smart_output.append("stderr:\n" + result.stderr.strip())
+        except subprocess.TimeoutExpired:
+            smart_output.append(
+                "smartctl timed out after 120 seconds — a drive may be "
+                "unresponsive."
+            )
+        except Exception as e:
+            smart_output.append(f"Unexpected error while running smartctl: {e}")
+
+        self.smart_text.setText("\n".join(smart_output))
+
+    @staticmethod
+    def _smart_drives():
+        """Whole physical block devices: SATA, NVMe, virtio, MMC, etc."""
+        skip = ("loop", "ram", "zram", "dm-", "md", "sr", "fd")
+        keep = ("sd", "hd", "vd", "xvd", "nvme", "mmcblk")
+        drives = []
+        for path in sorted(glob.glob("/sys/block/*")):
+            name = os.path.basename(path)
+            if name.startswith(skip) or not name.startswith(keep):
+                continue
+            drives.append(f"/dev/{name}")
+        return drives
+
+    @staticmethod
+    def _find_tool(name, extra_dirs=()):
+        """Locate an executable even when PATH is minimal (GUI sessions)."""
+        path = shutil.which(name)
+        if path:
+            return path
+        for directory in extra_dirs:
+            candidate = os.path.join(directory, name)
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+        return None
+
+    @classmethod
+    def _privilege_backend(cls):
+        """Return (name, argv_prefix) for the best available escalation tool.
+
+        pkexec/polkit is the freedesktop standard and is used by GNOME, KDE,
+        XFCE, Fedora and Ubuntu alike.  ``sudo -n`` is a fallback for systems
+        without polkit that have passwordless sudo configured.
+        """
+        pkexec = cls._find_tool("pkexec", ("/usr/bin", "/bin"))
+        if pkexec:
+            return "pkexec", [pkexec]
+        sudo = cls._find_tool("sudo", ("/usr/bin", "/bin"))
+        if sudo:
+            return "sudo", [sudo, "-n"]
+        return None, None
+
+    def _run_with_auth_dialog(self, argv):
+        """Run argv, stepping aside while the polkit dialog is shown.
+
+        The authentication window belongs to the polkit agent, so the app
+        cannot raise it directly (and Wayland forbids raising foreign
+        windows).  On some desktops — notably KDE with focus-stealing
+        prevention — it can open *behind* the main window.  Hiding our window
+        while authentication is pending makes sure the dialog is visible; the
+        window (and its maximized/full-screen state) is restored afterwards.
+        """
+        is_pkexec = os.path.basename(argv[0]) == "pkexec"
+        if not is_pkexec or not self.isVisible():
+            return subprocess.run(
+                argv, capture_output=True, text=True, check=False, timeout=120
+            )
+
+        was_maximized = self.isMaximized()
+        was_fullscreen = self.isFullScreen()
+        self.hide()
+        QApplication.processEvents()   # let the window manager unmap us
+        try:
+            return subprocess.run(
+                argv, capture_output=True, text=True, check=False, timeout=120
+            )
+        finally:
+            self.show()
+            if was_fullscreen:
+                self.showFullScreen()
+            elif was_maximized:
+                self.showMaximized()
+            self.raise_()
+            self.activateWindow()
+
+    def load_usb(self):
+        self.usb_text.setText(self.run_cmd(["lsusb"]))
+
+    def load_pci(self):
+        self.pci_text.setText(self.run_cmd(["lspci"]))
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Entry point
+# ─────────────────────────────────────────────────────────────────────────────
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    window = SystemSleuthApp()
+    window.show()
+    sys.exit(app.exec())

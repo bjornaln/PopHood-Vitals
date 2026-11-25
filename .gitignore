@@ -1,0 +1,22 @@
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Virtual environments
+venv/
+ven/
+activate/
+
+# Virtualenv accidentally created in the project root
+# (bin/, include/, lib/, lib64/, pyvenv.cfg); can be deleted safely.
+/bin/
+/include/
+/lib/
+/lib64
+/pyvenv.cfg
+
+# Local backups
+*.OLD
+*.OLD2
+*.BACKUP.py
