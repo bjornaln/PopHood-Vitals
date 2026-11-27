@@ -159,11 +159,17 @@ class SystemSleuthApp(QMainWindow):
         tab = QWidget()
         layout = QVBoxLayout(tab)
 
+        # last sampled rows, reused when only the sort order changes
+        self.proc_rows = []
+        self.proc_sample_time = "—"
+
         controls = QHBoxLayout()
         controls.addWidget(QLabel("Sort by:"))
         self.proc_sort = QComboBox()
         self.proc_sort.addItems(["CPU", "Memory"])
-        self.proc_sort.currentIndexChanged.connect(self._refresh_processes)
+        # Re-sorting must not take a new CPU sample: a sample taken only a
+        # few milliseconds after the previous one produces bogus percentages.
+        self.proc_sort.currentIndexChanged.connect(self._render_processes)
         controls.addWidget(self.proc_sort)
         controls.addStretch(1)
         self.proc_summary = QLabel("Collecting process information …")
@@ -211,10 +217,12 @@ class SystemSleuthApp(QMainWindow):
         self.proc_timer.timeout.connect(self._refresh_processes)
         self.proc_timer.start()
 
-        self._refresh_processes()
+        # Deliberately no immediate sample: the CPU delta would cover only the
+        # milliseconds since priming above.  The first timer tick (2 s later)
+        # gives a meaningful percentage.
 
-    def _refresh_processes(self, *_):
-        """Show the 10 busiest processes by CPU or memory."""
+    def _refresh_processes(self):
+        """Take a CPU/memory sample (called by the 2 s timer)."""
         try:
             processes = list(psutil.process_iter(
                 ["pid", "name", "username", "cpu_percent", "memory_info"],
@@ -236,6 +244,13 @@ class SystemSleuthApp(QMainWindow):
                 "rss": memory.rss if memory is not None else 0,
             })
 
+        self.proc_rows = rows
+        self.proc_sample_time = time.strftime("%H:%M:%S")
+        self._render_processes()
+
+    def _render_processes(self, *_):
+        """Sort the last sample and fill the table (no new sampling)."""
+        rows = list(self.proc_rows)
         by_memory = self.proc_sort.currentIndex() == 1
         if by_memory:
             rows.sort(key=lambda r: (r["rss"], r["cpu"]), reverse=True)
@@ -268,7 +283,7 @@ class SystemSleuthApp(QMainWindow):
         mode = "memory" if by_memory else "CPU"
         self.proc_summary.setText(
             f"Top {len(top)} by {mode} • {len(rows)} processes • "
-            f"updated {time.strftime('%H:%M:%S')}"
+            f"updated {self.proc_sample_time}"
         )
 
     @staticmethod
