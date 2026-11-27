@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QTabWidget, QTextEdit, QLabel, QProgressBar, QTableWidget,
     QTableWidgetItem, QHeaderView, QPushButton, QMessageBox, QCheckBox,
-    QAbstractItemView
+    QAbstractItemView, QComboBox
 )
 from PySide6.QtCore import QTimer, Qt
 from PySide6.QtGui import QPainter, QColor, QPen
@@ -99,6 +99,7 @@ class SystemSleuthApp(QMainWindow):
 
         # ---------- build each tab ----------
         self.init_overview_tab()
+        self.init_processes_tab()
         self.init_temps_tab()          # chart version
         self.init_storage_tab()
         self.init_smart_tab()
@@ -150,6 +151,134 @@ class SystemSleuthApp(QMainWindow):
             layout.addWidget(w)
 
         self.tabs.addTab(tab, "Overview & Metrics")
+
+    # --------------------------------------------------------------------- #
+    #  Top processes tab (read-only, 10 rows)
+    # --------------------------------------------------------------------- #
+    def init_processes_tab(self):
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+
+        controls = QHBoxLayout()
+        controls.addWidget(QLabel("Sort by:"))
+        self.proc_sort = QComboBox()
+        self.proc_sort.addItems(["CPU", "Memory"])
+        self.proc_sort.currentIndexChanged.connect(self._refresh_processes)
+        controls.addWidget(self.proc_sort)
+        controls.addStretch(1)
+        self.proc_summary = QLabel("Collecting process information …")
+        controls.addWidget(self.proc_summary)
+        layout.addLayout(controls)
+
+        self.proc_table = QTableWidget(0, 5)
+        self.proc_table.setHorizontalHeaderLabels(
+            ["PID", "Process", "User", "CPU %", "Memory"]
+        )
+        self.proc_table.setEditTriggers(
+            QAbstractItemView.EditTrigger.NoEditTriggers
+        )
+        self.proc_table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows
+        )
+        self.proc_table.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection
+        )
+        self.proc_table.verticalHeader().setVisible(False)
+        self.proc_table.setSortingEnabled(False)
+
+        header = self.proc_table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        self.proc_table.horizontalHeaderItem(3).setToolTip(
+            "Per-core; multi-threaded processes can exceed 100%."
+        )
+        self.proc_table.horizontalHeaderItem(4).setToolTip(
+            "Resident set size (RSS)."
+        )
+        layout.addWidget(self.proc_table, 1)
+
+        self.tabs.addTab(tab, "Processes")
+
+        # Prime psutil so the first cpu_percent() reading isn't all zeros.
+        for _ in psutil.process_iter(["cpu_percent"]):
+            pass
+
+        self.proc_timer = QTimer(self)
+        self.proc_timer.setInterval(2000)          # 2 s
+        self.proc_timer.timeout.connect(self._refresh_processes)
+        self.proc_timer.start()
+
+        self._refresh_processes()
+
+    def _refresh_processes(self, *_):
+        """Show the 10 busiest processes by CPU or memory."""
+        try:
+            processes = list(psutil.process_iter(
+                ["pid", "name", "username", "cpu_percent", "memory_info"],
+                ad_value=None,
+            ))
+        except Exception as exc:
+            self.proc_summary.setText(f"Could not read process list: {exc}")
+            return
+
+        rows = []
+        for proc in processes:
+            info = proc.info
+            memory = info.get("memory_info")
+            rows.append({
+                "pid": info.get("pid") or 0,
+                "name": info.get("name") or "?",
+                "user": info.get("username") or "—",
+                "cpu": float(info.get("cpu_percent") or 0.0),
+                "rss": memory.rss if memory is not None else 0,
+            })
+
+        by_memory = self.proc_sort.currentIndex() == 1
+        if by_memory:
+            rows.sort(key=lambda r: (r["rss"], r["cpu"]), reverse=True)
+        else:
+            rows.sort(key=lambda r: (r["cpu"], r["rss"]), reverse=True)
+        top = rows[:10]
+
+        self.proc_table.setRowCount(len(top))
+        for row, info in enumerate(top):
+            values = [
+                str(info["pid"]),
+                info["name"],
+                info["user"],
+                f"{info['cpu']:.1f}",
+                self._format_memory(info["rss"]),
+            ]
+            for col, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                if col in (0, 3, 4):
+                    item.setTextAlignment(
+                        Qt.AlignmentFlag.AlignRight
+                        | Qt.AlignmentFlag.AlignVCenter
+                    )
+                if col == 3 and info["cpu"] >= 50:
+                    item.setForeground(
+                        QColor("#ff6f61" if info["cpu"] >= 80 else "#ffb74d")
+                    )
+                self.proc_table.setItem(row, col, item)
+
+        mode = "memory" if by_memory else "CPU"
+        self.proc_summary.setText(
+            f"Top {len(top)} by {mode} • {len(rows)} processes • "
+            f"updated {time.strftime('%H:%M:%S')}"
+        )
+
+    @staticmethod
+    def _format_memory(rss_bytes):
+        if not rss_bytes:
+            return "—"
+        mb = rss_bytes / (1024 ** 2)
+        if mb >= 1024:
+            return f"{mb / 1024:.2f} GB"
+        return f"{mb:.1f} MB"
 
     # ─────────────────────────────────────────────────────────────────────────────
     #  Temperatures tab – live chart (fixed)
