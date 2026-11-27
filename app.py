@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import sys
 import glob
+import math
 import os
 import re
 import shlex
@@ -29,6 +30,8 @@ from PySide6.QtCharts import QChart, QChartView, QLineSeries, QValueAxis
 class SystemSleuthApp(QMainWindow):
     # keep the last 60 seconds of temperature data per sensor
     MAX_TEMP_POINTS = 60
+    # keep the last 60 one-second network traffic samples
+    MAX_NET_POINTS = 60
     # dark background colour that matches the rest of the UI
     CHART_BG_COLOR = "#1e1e1e"
 
@@ -106,6 +109,7 @@ class SystemSleuthApp(QMainWindow):
         self.init_usb_tab()
         self.init_pci_tab()
         self.init_network_tab()
+        self.init_network_traffic_tab()
 
         # Refresh network info whenever its tab becomes visible.
         self.tabs.currentChanged.connect(self._on_tab_changed)
@@ -119,6 +123,7 @@ class SystemSleuthApp(QMainWindow):
         self.timer.setInterval(1000)               # 1 s
         self.timer.timeout.connect(self.update_metrics)
         self.timer.timeout.connect(self._update_temp_chart)   # chart updater
+        self.timer.timeout.connect(self._update_net_traffic)  # traffic sampler
         self.timer.start()
 
         # ---------- initial data load ----------
@@ -1013,6 +1018,350 @@ class SystemSleuthApp(QMainWindow):
         return "\n".join(lines)
 
     # --------------------------------------------------------------------- #
+    #  Network Traffic tab – live throughput (last 60 s)
+    # --------------------------------------------------------------------- #
+    def init_network_traffic_tab(self):
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+
+        # [(monotonic timestamp, receive B/s, send B/s)]
+        self.net_history = []
+        self.net_totals = {"rx": 0.0, "tx": 0.0}
+        # (timestamp, bytes_recv, bytes_sent) for the selected interface
+        self.net_last_sample = None
+        self.net_iface = None
+
+        controls = QHBoxLayout()
+        controls.addWidget(QLabel("Interface:"))
+        self.net_iface_combo = QComboBox()
+        self.net_iface_combo.setMinimumWidth(180)
+        self.net_iface_combo.currentIndexChanged.connect(
+            self._on_net_iface_changed
+        )
+        controls.addWidget(self.net_iface_combo)
+
+        btn_reset = QPushButton("Reset History")
+        btn_reset.clicked.connect(self.reset_net_history)
+        controls.addWidget(btn_reset)
+        controls.addStretch(1)
+        layout.addLayout(controls)
+
+        self.net_traffic_summary = QLabel("Collecting network traffic …")
+        self.net_traffic_summary.setWordWrap(True)
+        self.net_traffic_summary.setToolTip(
+            "Session totals count from the last interface change or reset."
+        )
+        layout.addWidget(self.net_traffic_summary)
+
+        # ---- chart --------------------------------------------------------
+        self.net_chart = QChart()
+        self.net_chart.setTheme(QChart.ChartThemeDark)
+        self.net_chart.setTitle("Network Traffic (last 60 s)")
+        self.net_chart.setBackgroundBrush(QColor(self.CHART_BG_COLOR))
+        self.net_chart.legend().setVisible(True)
+
+        self.net_axis_x = QValueAxis()
+        self.net_axis_x.setLabelFormat("%d")
+        self.net_axis_x.setTitleText("seconds ago")
+        self.net_axis_x.setRange(0, self.MAX_NET_POINTS)
+        self.net_axis_x.setReverse(True)      # newest sample on the right
+        self.net_axis_x.setTickCount(7)
+
+        self.net_axis_y = QValueAxis()
+        self.net_axis_y.setLabelFormat("%.1f")
+        self.net_axis_y.setTitleText("Speed")
+        self.net_axis_y.setRange(0, 1)
+        self.net_axis_y.setTickCount(6)
+
+        self.net_chart.addAxis(self.net_axis_x, Qt.AlignBottom)
+        self.net_chart.addAxis(self.net_axis_y, Qt.AlignLeft)
+
+        self.net_rx_series = QLineSeries()
+        self.net_rx_series.setName("Download")
+        pen = QPen(QColor("#61a0ff"))
+        pen.setWidth(2)
+        self.net_rx_series.setPen(pen)
+
+        self.net_tx_series = QLineSeries()
+        self.net_tx_series.setName("Upload")
+        pen = QPen(QColor("#ffb74d"))
+        pen.setWidth(2)
+        self.net_tx_series.setPen(pen)
+
+        # Series must be added to the chart before attaching axes.
+        for series in (self.net_rx_series, self.net_tx_series):
+            self.net_chart.addSeries(series)
+            series.attachAxis(self.net_axis_x)
+            series.attachAxis(self.net_axis_y)
+
+        self.net_chart_view = QChartView(self.net_chart)
+        self.net_chart_view.setRenderHint(QPainter.Antialiasing)
+        self.net_chart_view.setRenderHint(QPainter.TextAntialiasing)
+        layout.addWidget(self.net_chart_view, 1)
+
+        self.net_traffic_status = QLabel("Waiting for traffic samples …")
+        layout.addWidget(self.net_traffic_status)
+
+        self.net_traffic_tab = tab
+        self.tabs.addTab(tab, "Network Traffic")
+
+        self._refresh_net_interfaces()
+
+    def _refresh_net_interfaces(self):
+        """Rebuild the interface picker, preserving the choice if possible."""
+        try:
+            stats = psutil.net_if_stats()
+        except Exception:
+            stats = {}
+
+        names = sorted(name for name in stats if name != "lo")
+        primary = self._primary_interface()
+        if primary not in names:
+            primary = None
+
+        wanted = self.net_iface
+        if wanted not in names:
+            wanted = (
+                primary
+                or self._first_active_interface(names, stats)
+                or (names[0] if names else None)
+            )
+
+        blocked = self.net_iface_combo.blockSignals(True)
+        self.net_iface_combo.clear()
+        for name in names:
+            label = f"{name} (primary)" if name == primary else name
+            self.net_iface_combo.addItem(label, name)
+        index = self.net_iface_combo.findData(wanted) if wanted else -1
+        if index >= 0:
+            self.net_iface_combo.setCurrentIndex(index)
+        self.net_iface_combo.blockSignals(blocked)
+
+        if wanted is None:
+            self.net_iface = None
+            self.net_last_sample = None
+            self.net_history.clear()
+            self.net_rx_series.clear()
+            self.net_tx_series.clear()
+            self.net_axis_y.setRange(0, 1)
+            self.net_chart.setTitle("Network Traffic (last 60 s)")
+            self.net_traffic_summary.setText("No network interfaces found.")
+            self.net_traffic_status.setText("")
+            return
+
+        if wanted != self.net_iface:
+            self._set_net_interface(wanted)
+
+    @staticmethod
+    def _first_active_interface(names, stats):
+        """Fallback default: an up interface with IPv4, else any up one."""
+        try:
+            addrs = psutil.net_if_addrs()
+        except Exception:
+            addrs = {}
+        for name in names:
+            st = stats.get(name)
+            if st and st.isup and any(
+                a.family == socket.AF_INET and a.address
+                for a in addrs.get(name, [])
+            ):
+                return name
+        for name in names:
+            st = stats.get(name)
+            if st and st.isup:
+                return name
+        return None
+
+    def _on_net_iface_changed(self, _index):
+        name = self.net_iface_combo.currentData()
+        if name and name != self.net_iface:
+            self._set_net_interface(name)
+
+    def _set_net_interface(self, name):
+        """Switch interfaces and start a fresh history and session total."""
+        self.net_iface = name
+        self.net_history.clear()
+        self.net_totals = {"rx": 0.0, "tx": 0.0}
+        self.net_rx_series.clear()
+        self.net_tx_series.clear()
+        self.net_axis_y.setRange(0, 1)
+        self.net_chart.setTitle(f"Network Traffic – {name} (last 60 s)")
+        self.net_traffic_summary.setText(f"{name} • waiting for first sample …")
+        self.net_traffic_status.setText("Waiting for traffic samples …")
+        self._baseline_net_sample()
+
+    def _baseline_net_sample(self):
+        """Remember the counters so the next tick measures a full interval."""
+        if not self.net_iface:
+            self.net_last_sample = None
+            return
+        try:
+            counters = psutil.net_io_counters(pernic=True).get(self.net_iface)
+        except Exception:
+            counters = None
+        if counters is None:
+            self.net_last_sample = None
+            self.net_traffic_status.setText(
+                f"No traffic counters available for {self.net_iface}."
+            )
+            return
+        self.net_last_sample = (
+            time.monotonic(), counters.bytes_recv, counters.bytes_sent
+        )
+
+    def reset_net_history(self):
+        """Clear the chart and session totals, then rebaseline the counters."""
+        self.net_history.clear()
+        self.net_totals = {"rx": 0.0, "tx": 0.0}
+        self.net_rx_series.clear()
+        self.net_tx_series.clear()
+        self.net_axis_y.setRange(0, 1)
+        self._baseline_net_sample()
+        if self.net_iface:
+            self.net_traffic_summary.setText(
+                f"{self.net_iface} • history and session totals cleared"
+            )
+        else:
+            self.net_traffic_summary.setText("No network interface selected.")
+        self.net_traffic_status.setText("Waiting for traffic samples …")
+
+    def _update_net_traffic(self):
+        """Sample counters once per second and refresh the traffic chart."""
+        if not self.net_iface:
+            return
+
+        try:
+            counters = psutil.net_io_counters(pernic=True).get(self.net_iface)
+        except Exception as exc:
+            self.net_traffic_status.setText(
+                f"Could not read traffic counters: {exc}"
+            )
+            return
+
+        if counters is None:
+            # The interface disappeared (VPN down, USB NIC unplugged, …).
+            self.net_last_sample = None
+            self.net_traffic_status.setText(
+                f"{self.net_iface} is no longer present; refreshing …"
+            )
+            self._refresh_net_interfaces()
+            return
+
+        now = time.monotonic()
+        recv, sent = counters.bytes_recv, counters.bytes_sent
+
+        if self.net_last_sample is None:
+            self.net_last_sample = (now, recv, sent)
+            self.net_traffic_status.setText("Waiting for the next sample …")
+            return
+
+        last_time, last_recv, last_sent = self.net_last_sample
+        elapsed = now - last_time
+        if elapsed <= 0:
+            return
+
+        # Counters reset when an interface is restarted. Never let that show
+        # up as a negative delta or an absurd spike.
+        rx_delta = max(0, recv - last_recv)
+        tx_delta = max(0, sent - last_sent)
+
+        self.net_last_sample = (now, recv, sent)
+        self.net_totals["rx"] += rx_delta
+        self.net_totals["tx"] += tx_delta
+
+        self.net_history.append((
+            now, rx_delta / elapsed, tx_delta / elapsed
+        ))
+        while (
+            self.net_history
+            and now - self.net_history[0][0] > self.MAX_NET_POINTS
+        ):
+            self.net_history.pop(0)
+
+        self._render_net_traffic(now)
+
+    def _render_net_traffic(self, now):
+        """Redraw the chart and summary from the stored samples."""
+        if not self.net_history:
+            return
+
+        max_rate = max(max(rx, tx) for _, rx, tx in self.net_history)
+        divisor, unit, axis_max = self._net_axis_scale(max_rate)
+
+        self.net_axis_y.setTitleText(f"Speed ({unit})")
+        self.net_axis_y.setRange(0, axis_max)
+        self.net_axis_y.setLabelFormat("%.1f" if axis_max < 10 else "%.0f")
+
+        self.net_rx_series.clear()
+        self.net_tx_series.clear()
+        for ts, rx, tx in self.net_history:
+            x = now - ts
+            self.net_rx_series.append(x, rx / divisor)
+            self.net_tx_series.append(x, tx / divisor)
+
+        _, rx, tx = self.net_history[-1]
+        self.net_traffic_summary.setText(
+            f"{self.net_iface} • ↓ {self._format_rate(rx)} • "
+            f"↑ {self._format_rate(tx)} • "
+            f"session ↓ {self._format_bytes(self.net_totals['rx'])} • "
+            f"↑ {self._format_bytes(self.net_totals['tx'])}"
+        )
+        samples = len(self.net_history)
+        plural = "" if samples == 1 else "s"
+        self.net_traffic_status.setText(
+            f"Live • {samples} sample{plural} • "
+            f"updated {time.strftime('%H:%M:%S')}"
+        )
+
+    @classmethod
+    def _net_axis_scale(cls, max_rate):
+        """Pick a readable unit and a rounded maximum for the Y axis."""
+        if max_rate >= 1e9:
+            divisor, unit, floor = 1e9, "GB/s", 1.0
+        elif max_rate >= 1e6:
+            divisor, unit, floor = 1e6, "MB/s", 1.0
+        elif max_rate >= 1e3:
+            divisor, unit, floor = 1e3, "KB/s", 10.0
+        else:
+            divisor, unit, floor = 1.0, "B/s", 100.0
+
+        axis_max = max(
+            floor, cls._nice_axis_max(max_rate / divisor * 1.15)
+        )
+        return divisor, unit, axis_max
+
+    @staticmethod
+    def _nice_axis_max(value):
+        """Round an axis maximum up to a readable 1/1.5/2/3/5/7.5 step."""
+        if value <= 0:
+            return 1.0
+        magnitude = 10 ** math.floor(math.log10(value))
+        for step in (1, 1.5, 2, 3, 5, 7.5, 10):
+            if value <= step * magnitude:
+                return step * magnitude
+        return 10 * magnitude
+
+    @staticmethod
+    def _format_rate(bytes_per_second):
+        if bytes_per_second >= 1e9:
+            return f"{bytes_per_second / 1e9:.2f} GB/s"
+        if bytes_per_second >= 1e6:
+            return f"{bytes_per_second / 1e6:.2f} MB/s"
+        if bytes_per_second >= 1e3:
+            return f"{bytes_per_second / 1e3:.1f} KB/s"
+        return f"{bytes_per_second:.0f} B/s"
+
+    @staticmethod
+    def _format_bytes(count):
+        if count >= 1e9:
+            return f"{count / 1e9:.2f} GB"
+        if count >= 1e6:
+            return f"{count / 1e6:.1f} MB"
+        if count >= 1e3:
+            return f"{count / 1e3:.1f} KB"
+        return f"{count:.0f} B"
+
+    # --------------------------------------------------------------------- #
     #  Live‑metrics updater (CPU, RAM, disks, also triggers temperature refresh)
     # --------------------------------------------------------------------- #
     def update_metrics(self):
@@ -1098,6 +1447,8 @@ class SystemSleuthApp(QMainWindow):
         """Refresh data that can change while the app is running."""
         if self.tabs.widget(index) is self.network_tab:
             self.load_network()
+        elif self.tabs.widget(index) is self.net_traffic_tab:
+            self._refresh_net_interfaces()
 
     def load_temperatures(self):
         lines = []
