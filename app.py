@@ -162,19 +162,28 @@ class SystemSleuthApp(QMainWindow):
         # last sampled rows, reused when only the sort order changes
         self.proc_rows = []
         self.proc_sample_time = "—"
+        # which CPU unit the CPU column shows: "total" or "per core"
+        self.proc_cpu_unit = "total"
 
         controls = QHBoxLayout()
         controls.addWidget(QLabel("Sort by:"))
         self.proc_sort = QComboBox()
-        self.proc_sort.addItems(["CPU", "Memory"])
+        self.proc_sort.addItems(["CPU (Total)", "CPU (Per Core)", "Memory"])
+        self.proc_sort.setToolTip(
+            "The two CPU options rank processes identically; they only "
+            "change whether CPU % is shown as a share of all CPUs or of "
+            "one core."
+        )
         # Re-sorting must not take a new CPU sample: a sample taken only a
         # few milliseconds after the previous one produces bogus percentages.
         self.proc_sort.currentIndexChanged.connect(self._render_processes)
         controls.addWidget(self.proc_sort)
         controls.addStretch(1)
-        self.proc_summary = QLabel("Collecting process information …")
-        controls.addWidget(self.proc_summary)
         layout.addLayout(controls)
+
+        self.proc_summary = QLabel("Collecting process information …")
+        self.proc_summary.setWordWrap(True)
+        layout.addWidget(self.proc_summary)
 
         self.proc_table = QTableWidget(0, 5)
         self.proc_table.setHorizontalHeaderLabels(
@@ -199,7 +208,8 @@ class SystemSleuthApp(QMainWindow):
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
         self.proc_table.horizontalHeaderItem(3).setToolTip(
-            "Per-core; multi-threaded processes can exceed 100%."
+            "Total: percentage of all logical CPUs. "
+            "Per core: 100% = one full core (can exceed 100%)."
         )
         self.proc_table.horizontalHeaderItem(4).setToolTip(
             "Resident set size (RSS)."
@@ -250,21 +260,41 @@ class SystemSleuthApp(QMainWindow):
 
     def _render_processes(self, *_):
         """Sort the last sample and fill the table (no new sampling)."""
+        index = self.proc_sort.currentIndex()
+        by_memory = index == 2
+
+        # Remember the CPU unit independently of the memory sort.
+        if index == 0:
+            self.proc_cpu_unit = "total"
+        elif index == 1:
+            self.proc_cpu_unit = "per core"
+        per_core = self.proc_cpu_unit == "per core"
+
+        num_cpus = psutil.cpu_count(logical=True) or 1
+        cpu_scale = 1.0 if per_core else 1.0 / num_cpus
+
         rows = list(self.proc_rows)
-        by_memory = self.proc_sort.currentIndex() == 1
         if by_memory:
             rows.sort(key=lambda r: (r["rss"], r["cpu"]), reverse=True)
         else:
             rows.sort(key=lambda r: (r["cpu"], r["rss"]), reverse=True)
         top = rows[:10]
 
+        self.proc_table.horizontalHeaderItem(3).setText(
+            f"CPU % ({self.proc_cpu_unit})"
+        )
+
         self.proc_table.setRowCount(len(top))
         for row, info in enumerate(top):
+            cpu_value = info["cpu"] * cpu_scale
+            cpu_text = (
+                f"{cpu_value:.1f}" if per_core else f"{cpu_value:.2f}"
+            )
             values = [
                 str(info["pid"]),
                 info["name"],
                 info["user"],
-                f"{info['cpu']:.1f}",
+                cpu_text,
                 self._format_memory(info["rss"]),
             ]
             for col, value in enumerate(values):
@@ -274,16 +304,20 @@ class SystemSleuthApp(QMainWindow):
                         Qt.AlignmentFlag.AlignRight
                         | Qt.AlignmentFlag.AlignVCenter
                     )
-                if col == 3 and info["cpu"] >= 50:
-                    item.setForeground(
-                        QColor("#ff6f61" if info["cpu"] >= 80 else "#ffb74d")
-                    )
+                if col == 3:
+                    # thresholds depend on the unit: 50/80% of one core is
+                    # very different from 50/80% of the whole machine
+                    hot, very_hot = (50, 80) if per_core else (25, 50)
+                    if cpu_value >= hot:
+                        item.setForeground(
+                            QColor("#ff6f61" if cpu_value >= very_hot else "#ffb74d")
+                        )
                 self.proc_table.setItem(row, col, item)
 
         mode = "memory" if by_memory else "CPU"
         self.proc_summary.setText(
             f"Top {len(top)} by {mode} • {len(rows)} processes • "
-            f"updated {self.proc_sample_time}"
+            f"CPU % ({self.proc_cpu_unit}) • updated {self.proc_sample_time}"
         )
 
     @staticmethod
