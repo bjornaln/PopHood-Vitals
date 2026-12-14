@@ -20,3 +20,7 @@ activate/
 *.OLD
 *.OLD2
 *.BACKUP.py
+
+# AppImage build output
+/build/
+/dist/

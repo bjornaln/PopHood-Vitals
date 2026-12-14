@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView, QComboBox, QGridLayout
 )
 from PySide6.QtCore import QTimer, Qt
-from PySide6.QtGui import QPainter, QColor, QPen
+from PySide6.QtGui import QIcon, QPainter, QColor, QPen
 from PySide6.QtCharts import QChart, QChartView, QLineSeries, QValueAxis
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -40,6 +40,16 @@ class PopHoodVitalsApp(QMainWindow):
     # pci.ids locations used to turn GPU IDs into readable names when
     # lspci is unavailable (Fedora/Arch vs Debian/Ubuntu).
     PCI_IDS_PATHS = ("/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids")
+
+    @staticmethod
+    def _asset_path(name):
+        """Locate a bundled asset next to app.py (also inside an AppImage)."""
+        base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+        for candidate in (os.path.join(base, name),
+                          os.path.join(base, "assets", name)):
+            if os.path.exists(candidate):
+                return candidate
+        return os.path.join(base, name)
 
     # ------------------------------------------------------------------ #
     #  Sensor curation
@@ -84,6 +94,7 @@ class PopHoodVitalsApp(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("PopHood Vitals – Hardware & System Dashboard")
+        self.setWindowIcon(QIcon(self._asset_path("pophood-vitals.png")))
         self.resize(1100, 700)
 
         # ---------- central widget ----------
@@ -2055,6 +2066,8 @@ class PopHoodVitalsApp(QMainWindow):
 # ─────────────────────────────────────────────────────────────────────────────
 if __name__ == "__main__":
     app = QApplication(sys.argv)
+    app.setApplicationName("PopHood Vitals")
+    app.setDesktopFileName("pophood-vitals")
     window = PopHoodVitalsApp()
     window.show()
     sys.exit(app.exec())

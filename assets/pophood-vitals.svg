@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1d2433"/>
+      <stop offset="1" stop-color="#0e121a"/>
+    </linearGradient>
+    <linearGradient id="pulse" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#2dd4bf"/>
+      <stop offset="0.55" stop-color="#34d399"/>
+      <stop offset="1" stop-color="#4ade80"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="16" y="16" width="480" height="480" rx="108"
+        fill="url(#bg)" stroke="#2c3648" stroke-width="8"/>
+
+  <polyline points="92,272 158,272 194,194 240,346 284,230 316,272 420,272"
+            fill="none" stroke="url(#pulse)" stroke-width="30"
+            stroke-linecap="round" stroke-linejoin="round"/>
+
+  <circle cx="420" cy="272" r="15" fill="#4ade80"/>
+</svg>
