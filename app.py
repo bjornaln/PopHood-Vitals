@@ -155,7 +155,7 @@ class SystemSleuthApp(QMainWindow):
                   self.disk_label, self.disk_text):
             layout.addWidget(w)
 
-        self.tabs.addTab(tab, "Overview & Metrics")
+        self.tabs.addTab(tab, "Overview Metrics")
 
     # --------------------------------------------------------------------- #
     #  Top processes tab (read-only, 10 rows)
