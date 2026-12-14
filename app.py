@@ -29,6 +29,7 @@ from PySide6.QtCharts import QChart, QChartView, QLineSeries, QValueAxis
 # Main window
 # ─────────────────────────────────────────────────────────────────────────────
 class SystemSleuthApp(QMainWindow):
+    APP_VERSION = "1.0.0"
     # keep the last 60 seconds of temperature data per sensor
     MAX_TEMP_POINTS = 60
     # keep the last 60 one-second network traffic samples
@@ -116,6 +117,7 @@ class SystemSleuthApp(QMainWindow):
         self.init_pci_tab()
         self.init_network_tab()
         self.init_network_traffic_tab()
+        self.init_about_tab()
 
         # Refresh network info whenever its tab becomes visible.
         self.tabs.currentChanged.connect(self._on_tab_changed)
@@ -457,6 +459,80 @@ class SystemSleuthApp(QMainWindow):
         if not total:
             return "Unknown"
         return f"{total / (1024 ** 3):.1f} GiB"
+
+    # --------------------------------------------------------------------- #
+    #  About tab (version + credits)
+    # --------------------------------------------------------------------- #
+    def init_about_tab(self):
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(24, 24, 24, 24)
+        layout.setSpacing(12)
+
+        title = QLabel("SystemSleuth")
+        title.setStyleSheet("font-size: 24px; font-weight: bold;")
+        layout.addWidget(title)
+
+        subtitle = QLabel("Hardware & System Dashboard")
+        subtitle.setStyleSheet("color: #9e9e9e;")
+        layout.addWidget(subtitle)
+
+        version = QLabel(f"Version {self.APP_VERSION}")
+        version.setStyleSheet("color: #9e9e9e;")
+        layout.addWidget(version)
+
+        layout.addSpacing(18)
+
+        credits_title = QLabel("Credits")
+        credits_title.setStyleSheet("font-size: 16px; font-weight: bold;")
+        layout.addWidget(credits_title)
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(28)
+        grid.setVerticalSpacing(10)
+        grid.setColumnStretch(1, 1)
+
+        credits = (
+            (
+                "Senior Developer",
+                "DeepSeek V4.1 Flash Free",
+                "AI pair programmer running in OpenCode.",
+            ),
+            (
+                "Lead Noob",
+                "Bjørn Helge Alnes",
+                "Project lead and hardware wrangler.",
+            ),
+        )
+
+        for row, (role, name, tip) in enumerate(credits):
+            role_label = QLabel(role)
+            role_label.setStyleSheet("font-weight: bold;")
+            role_label.setMinimumWidth(140)
+            role_label.setToolTip(tip)
+
+            name_label = QLabel(name)
+            name_label.setWordWrap(True)
+            name_label.setTextFormat(Qt.TextFormat.PlainText)
+            name_label.setTextInteractionFlags(
+                Qt.TextInteractionFlag.TextSelectableByMouse
+            )
+            name_label.setToolTip(tip)
+
+            grid.addWidget(role_label, row, 0)
+            grid.addWidget(name_label, row, 1)
+
+        layout.addLayout(grid)
+        layout.addSpacing(18)
+
+        footer = QLabel("Built with PySide6 and psutil.")
+        footer.setStyleSheet("color: #9e9e9e;")
+        layout.addWidget(footer)
+
+        layout.addStretch(1)
+
+        self.about_tab = tab
+        self.tabs.addTab(tab, "About")
 
     # --------------------------------------------------------------------- #
     #  Top processes tab (read-only, 10 rows)
