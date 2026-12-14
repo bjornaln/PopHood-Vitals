@@ -28,7 +28,7 @@ from PySide6.QtCharts import QChart, QChartView, QLineSeries, QValueAxis
 # ─────────────────────────────────────────────────────────────────────────────
 # Main window
 # ─────────────────────────────────────────────────────────────────────────────
-class SystemSleuthApp(QMainWindow):
+class PopHoodVitalsApp(QMainWindow):
     APP_VERSION = "1.0.0"
     # keep the last 60 seconds of temperature data per sensor
     MAX_TEMP_POINTS = 60
@@ -83,7 +83,7 @@ class SystemSleuthApp(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("SystemSleuth – Hardware & System Dashboard")
+        self.setWindowTitle("PopHood Vitals – Hardware & System Dashboard")
         self.resize(1100, 700)
 
         # ---------- central widget ----------
@@ -92,7 +92,7 @@ class SystemSleuthApp(QMainWindow):
         main_layout = QVBoxLayout(central)
 
         # ---------- title ----------
-        title = QLabel("🔍 SystemSleuth Dashboard")
+        title = QLabel("🔍 PopHood Vitals Dashboard")
         title.setStyleSheet("font-size: 20px; font-weight: bold; margin: 10px;")
         main_layout.addWidget(title)
 
@@ -469,7 +469,7 @@ class SystemSleuthApp(QMainWindow):
         layout.setContentsMargins(24, 24, 24, 24)
         layout.setSpacing(12)
 
-        title = QLabel("SystemSleuth")
+        title = QLabel("PopHood Vitals")
         title.setStyleSheet("font-size: 24px; font-weight: bold;")
         layout.addWidget(title)
 
@@ -1232,12 +1232,12 @@ class SystemSleuthApp(QMainWindow):
 
     @staticmethod
     def _net_type(name):
-        raw = SystemSleuthApp._read_sysfs(f"/sys/class/net/{name}/type")
+        raw = PopHoodVitalsApp._read_sysfs(f"/sys/class/net/{name}/type")
         try:
             type_id = int(raw)
         except ValueError:
             return "Unknown"
-        label = SystemSleuthApp.NET_TYPES.get(type_id, f"Type {type_id}")
+        label = PopHoodVitalsApp.NET_TYPES.get(type_id, f"Type {type_id}")
         # Ethernet-like interfaces without a backing device are virtual
         # (bridges, veth pairs, VPN leak-protection devices, …).
         if type_id == 1 and not os.path.exists(f"/sys/class/net/{name}/device"):
@@ -1892,7 +1892,7 @@ class SystemSleuthApp(QMainWindow):
         if backend is None:
             smart_output.append(
                 "No privilege-escalation tool found.\n\n"
-                "SystemSleuth needs root to read S.M.A.R.T. data. Install "
+                "PopHood Vitals needs root to read S.M.A.R.T. data. Install "
                 "polkit (which provides 'pkexec'; included by default on "
                 "Fedora, Ubuntu, KDE and GNOME desktops) or configure "
                 "passwordless sudo for smartctl."
@@ -2055,6 +2055,6 @@ class SystemSleuthApp(QMainWindow):
 # ─────────────────────────────────────────────────────────────────────────────
 if __name__ == "__main__":
     app = QApplication(sys.argv)
-    window = SystemSleuthApp()
+    window = PopHoodVitalsApp()
     window.show()
     sys.exit(app.exec())
