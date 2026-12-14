@@ -1,0 +1,4 @@
+# Runtime dependencies for running app.py from source.
+# The AppImage bundles these (plus a portable Python runtime).
+PySide6>=6.12
+psutil>=7.0
