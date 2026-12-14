@@ -3,6 +3,7 @@ import sys
 import glob
 import math
 import os
+import platform
 import re
 import shlex
 import shutil
@@ -18,7 +19,7 @@ from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QTabWidget, QTextEdit, QLabel, QProgressBar, QTableWidget,
     QTableWidgetItem, QHeaderView, QPushButton, QMessageBox, QCheckBox,
-    QAbstractItemView, QComboBox
+    QAbstractItemView, QComboBox, QGridLayout
 )
 from PySide6.QtCore import QTimer, Qt
 from PySide6.QtGui import QPainter, QColor, QPen
@@ -34,6 +35,10 @@ class SystemSleuthApp(QMainWindow):
     MAX_NET_POINTS = 60
     # dark background colour that matches the rest of the UI
     CHART_BG_COLOR = "#1e1e1e"
+
+    # pci.ids locations used to turn GPU IDs into readable names when
+    # lspci is unavailable (Fedora/Arch vs Debian/Ubuntu).
+    PCI_IDS_PATHS = ("/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids")
 
     # ------------------------------------------------------------------ #
     #  Sensor curation
@@ -78,7 +83,7 @@ class SystemSleuthApp(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("SystemSleuth – Hardware & System Dashboard")
-        self.resize(1000, 700)
+        self.resize(1100, 700)
 
         # ---------- central widget ----------
         central = QWidget()
@@ -101,6 +106,7 @@ class SystemSleuthApp(QMainWindow):
         self.temp_series: dict[str, QLineSeries] = {}
 
         # ---------- build each tab ----------
+        self.init_system_info_tab()
         self.init_overview_tab()
         self.init_processes_tab()
         self.init_temps_tab()          # chart version
@@ -156,6 +162,301 @@ class SystemSleuthApp(QMainWindow):
             layout.addWidget(w)
 
         self.tabs.addTab(tab, "Overview Metrics")
+
+    # --------------------------------------------------------------------- #
+    #  System Info tab (KDE-style static summary)
+    # --------------------------------------------------------------------- #
+    def init_system_info_tab(self):
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(24, 24, 24, 24)
+        layout.setSpacing(16)
+
+        heading = QLabel("System Information")
+        heading.setStyleSheet("font-size: 18px; font-weight: bold;")
+        layout.addWidget(heading)
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(28)
+        grid.setVerticalSpacing(12)
+        grid.setColumnStretch(1, 1)
+
+        rows = (
+            ("Distribution", self._distribution_name(),
+             "Read from os-release (the host's when inside Flatpak)."),
+            ("Kernel", self._kernel_description(),
+             "Running kernel version."),
+            ("CPU", self._cpu_description(),
+             "Model, physical cores, and logical threads."),
+            ("GPU", self._gpu_description(),
+             "Detected via lspci, with a sysfs fallback."),
+            ("Memory", self._memory_description(),
+             "Total usable physical memory."),
+        )
+
+        for row, (label, value, tip) in enumerate(rows):
+            name = QLabel(label)
+            name.setStyleSheet("font-weight: bold;")
+            name.setAlignment(
+                Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft
+            )
+            name.setMinimumWidth(110)
+            name.setToolTip(tip)
+
+            text = QLabel(value)
+            text.setWordWrap(True)
+            text.setTextFormat(Qt.TextFormat.PlainText)
+            text.setToolTip(tip)
+            text.setTextInteractionFlags(
+                Qt.TextInteractionFlag.TextSelectableByMouse
+            )
+            text.setAlignment(
+                Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft
+            )
+
+            grid.addWidget(name, row, 0)
+            grid.addWidget(text, row, 1)
+
+        layout.addLayout(grid)
+        layout.addStretch(1)
+
+        self.system_info_tab = tab
+        self.tabs.addTab(tab, "System Info")
+
+    # ---- System Info helpers ------------------------------------------- #
+    @staticmethod
+    def _distribution_name():
+        """Read PRETTY_NAME from os-release, with sensible fallbacks."""
+        data = {}
+        # Inside Flatpak, /etc/os-release describes the runtime; the host's
+        # real distribution is exposed at /run/host/os-release.
+        for path in (
+            "/run/host/os-release", "/etc/os-release", "/usr/lib/os-release"
+        ):
+            try:
+                with open(path, "r", encoding="utf-8") as fh:
+                    for line in fh:
+                        line = line.strip()
+                        if not line or line.startswith("#") or "=" not in line:
+                            continue
+                        key, _, value = line.partition("=")
+                        value = value.strip()
+                        if (
+                            len(value) >= 2
+                            and value[0] == value[-1]
+                            and value[0] in "\"'"
+                        ):
+                            value = value[1:-1]
+                        data[key] = value
+            except OSError:
+                continue
+            break
+
+        pretty = data.get("PRETTY_NAME")
+        if pretty:
+            return pretty
+        name = data.get("NAME") or platform.system() or "Linux"
+        version = data.get("VERSION")
+        if version and version not in name:
+            return f"{name} {version}"
+        return name
+
+    @staticmethod
+    def _kernel_description():
+        release = platform.release() or "Unknown"
+        machine = platform.machine()
+        if machine and machine not in release:
+            return f"{release} ({machine})"
+        return release
+
+    @classmethod
+    def _cpu_description(cls):
+        model = cls._cpu_model()
+        physical = psutil.cpu_count(logical=False)
+        logical = psutil.cpu_count(logical=True)
+
+        if physical and logical and physical != logical:
+            cores = f"{physical} cores • {logical} threads"
+        elif physical:
+            cores = f"{physical} cores"
+        elif logical:
+            cores = f"{logical} logical CPUs"
+        else:
+            cores = ""
+
+        return f"{model}\n{cores}" if cores else model
+
+    @staticmethod
+    def _cpu_model():
+        try:
+            with open(
+                "/proc/cpuinfo", "r", encoding="utf-8", errors="replace"
+            ) as fh:
+                for line in fh:
+                    key, sep, value = line.partition(":")
+                    if not sep:
+                        continue
+                    if key.strip().lower() in ("model name", "hardware"):
+                        value = value.strip()
+                        if value:
+                            return value
+        except OSError:
+            pass
+        return platform.processor() or "Unknown CPU"
+
+    @classmethod
+    def _gpu_description(cls):
+        names = cls._gpu_names_from_lspci()
+        if not names:
+            names = cls._gpu_names_from_sysfs()
+        return " • ".join(names) if names else "Not detected"
+
+    @classmethod
+    def _gpu_names_from_lspci(cls):
+        """Human-readable GPU names from lspci's display-controller lines."""
+        lspci = cls._find_tool(
+            "lspci", ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
+        )
+        if lspci is None:
+            return []
+
+        try:
+            result = subprocess.run(
+                [lspci], capture_output=True, text=True, timeout=3,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return []
+
+        if result.returncode != 0:
+            return []
+
+        pattern = re.compile(
+            r"^[0-9a-fA-F:.]+\s+"
+            r"(?:VGA compatible controller|3D controller|Display controller)"
+            r"(?:\s+\[[0-9a-fA-F]{4}\])?:\s*(.+)$"
+        )
+        names = []
+        for line in result.stdout.splitlines():
+            match = pattern.match(line)
+            if not match:
+                continue
+            name = re.sub(
+                r"\s*\(rev [0-9a-fA-F]+\)\s*$", "", match.group(1)
+            ).strip()
+            if name:
+                names.append(cls._short_gpu_name(name))
+        return names
+
+    @staticmethod
+    def _short_gpu_name(name):
+        """Turn lspci/pci.ids vendor strings into a compact marketing name."""
+        vendors = (
+            ("Advanced Micro Devices, Inc. [AMD/ATI]", "AMD"),
+            ("Advanced Micro Devices, Inc. [AMD]", "AMD"),
+            ("Advanced Micro Devices, Inc.", "AMD"),
+            ("NVIDIA Corporation", "NVIDIA"),
+            ("Intel Corporation", "Intel"),
+        )
+        for long_name, short_name in vendors:
+            if not name.startswith(long_name):
+                continue
+            rest = name[len(long_name):].strip()
+            models = re.findall(r"\[([^\]]+)\]", rest)
+            if models and re.match(
+                r"(Radeon|GeForce|Arc|Iris|UHD)", models[-1]
+            ):
+                return f"{short_name} {models[-1]}"
+            return f"{short_name} {rest}".strip()
+        return name
+
+    @classmethod
+    def _gpu_names_from_sysfs(cls):
+        """Fallback: identify display devices through /sys/class/drm."""
+        names = []
+        seen = set()
+        for card in sorted(glob.glob("/sys/class/drm/card[0-9]*")):
+            if "-" in os.path.basename(card):
+                continue
+
+            device = os.path.join(card, "device")
+            key = os.path.realpath(device)
+            if key in seen:
+                continue
+            seen.add(key)
+
+            class_id = cls._read_sysfs(os.path.join(device, "class"))
+            if not class_id.startswith("0x03"):
+                continue
+
+            vendor = cls._read_sysfs(os.path.join(device, "vendor"))
+            dev_id = cls._read_sysfs(os.path.join(device, "device"))
+            if not vendor or not dev_id:
+                continue
+
+            vendor_id = vendor.removeprefix("0x").lower()
+            device_id = dev_id.removeprefix("0x").lower()
+            name = cls._pci_name(vendor_id, device_id)
+
+            if not name:
+                vendor_name = {
+                    "1002": "AMD",
+                    "10de": "NVIDIA",
+                    "8086": "Intel",
+                    "1af4": "Red Hat (virtio)",
+                    "15ad": "VMware",
+                }.get(vendor_id, f"GPU {vendor_id}")
+                name = f"{vendor_name} GPU {device_id}"
+
+            name = cls._short_gpu_name(name)
+            uevent = cls._read_sysfs(os.path.join(device, "uevent"))
+            driver = re.search(r"^DRIVER=(.+)$", uevent, re.MULTILINE)
+            if driver:
+                name = f"{name} ({driver.group(1).strip()})"
+
+            names.append(name)
+        return names
+
+    @classmethod
+    def _pci_name(cls, vendor_id, device_id):
+        """Look up a PCI vendor/device pair in the system's pci.ids."""
+        for path in cls.PCI_IDS_PATHS:
+            try:
+                with open(
+                    path, "r", encoding="utf-8", errors="replace"
+                ) as fh:
+                    vendor_name = None
+                    in_vendor = False
+                    for line in fh:
+                        if not line.strip() or line.startswith("#"):
+                            continue
+
+                        if line[0] not in "\t ":
+                            vendor, sep, name = line.partition("  ")
+                            if not sep:
+                                continue
+                            in_vendor = vendor.lower() == vendor_id
+                            if in_vendor:
+                                vendor_name = name.strip()
+                        elif in_vendor:
+                            device, sep, name = line.strip().partition("  ")
+                            if sep and device.lower() == device_id:
+                                return (
+                                    f"{vendor_name} {name.strip()}".strip()
+                                )
+            except OSError:
+                continue
+        return None
+
+    @staticmethod
+    def _memory_description():
+        try:
+            total = psutil.virtual_memory().total
+        except Exception:
+            return "Unknown"
+        if not total:
+            return "Unknown"
+        return f"{total / (1024 ** 3):.1f} GiB"
 
     # --------------------------------------------------------------------- #
     #  Top processes tab (read-only, 10 rows)
